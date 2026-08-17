@@ -1,0 +1,14 @@
+# 凭证文件 (含 Token, 绝不能提交)
+credentials.json
+
+# 日志文件
+logs/
+
+# 状态文件
+*.state
+*.tmp
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
