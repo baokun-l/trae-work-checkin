@@ -51,9 +51,9 @@ Write-Host ""
 # 任务名称前缀
 $TaskPrefix = "TraeWorkCheckin"
 
-# 三个执行时间: 早 8:30 / 中 12:30 / 晚 20:30
+# 三个执行时间: 早 9:00 / 中 12:30 / 晚 20:30
 $Times = @(
-    @{ Time = "08:30"; Label = "早" },
+    @{ Time = "09:00"; Label = "早" },
     @{ Time = "12:30"; Label = "中" },
     @{ Time = "20:30"; Label = "晚" }
 )
@@ -81,8 +81,8 @@ Write-Host "============================================================" -Foreg
 Write-Host ""
 Write-Host "管理命令:" -ForegroundColor White
 Write-Host "  查看任务:   schtasks /Query /TN TraeWorkCheckin_*"
-Write-Host "  手动触发:   schtasks /Run /TN TraeWorkCheckin_0830"
-Write-Host "  删除单个:   schtasks /Delete /TN TraeWorkCheckin_0830 /F"
+Write-Host "  手动触发:   schtasks /Run /TN TraeWorkCheckin_0900"
+Write-Host "  删除单个:   schtasks /Delete /TN TraeWorkCheckin_0900 /F"
 Write-Host "  删除全部:"
 Write-Host '    Get-ScheduledTask -TaskName "TraeWorkCheckin_*" | Unregister-ScheduledTask -Confirm:$false'
 Write-Host ""

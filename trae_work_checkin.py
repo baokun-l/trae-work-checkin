@@ -833,8 +833,8 @@ def cmd_schedule():
     # 任务名称
     task_name = "TraeWorkCheckin"
 
-    # 三个执行时间: 早 8:30 / 中 12:30 / 晚 20:30
-    times = ["08:30", "12:30", "20:30"]
+    # 三个执行时间: 早 9:00 / 中 12:30 / 晚 20:30
+    times = ["09:00", "12:30", "20:30"]
 
     print(f"Python: {python_exe}")
     print(f"脚本:   {script_path}")
@@ -885,8 +885,8 @@ def cmd_schedule():
     print()
     print("管理命令:")
     print(f"  查看任务: schtasks /Query /TN TraeWorkCheckin_*")
-    print(f"  手动触发: schtasks /Run /TN TraeWorkCheckin_0830")
-    print(f"  删除任务: schtasks /Delete /TN TraeWorkCheckin_0830 /F")
+    print(f"  手动触发: schtasks /Run /TN TraeWorkCheckin_0900")
+    print(f"  删除任务: schtasks /Delete /TN TraeWorkCheckin_0900 /F")
     print(f"  删除全部: for /f %i in ('schtasks /Query /TN TraeWorkCheckin_* /FO CSV /NH') do schtasks /Delete /TN %~i /F")
 
 
