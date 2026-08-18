@@ -657,6 +657,14 @@ def do_checkin(creds):
     success = result.get("success", True)
     claimed_credits = result.get("credits", 0)
 
+    # 识别服务器限频 (code 9074 或 message 含"频繁")
+    # Trae 客户端自身也会尝试签到, 两者争抢会触发此限频, 非程序故障
+    code = result.get("code", 0)
+    if code == 9074 or "频繁" in msg or "too frequent" in msg.lower():
+        log.warning(f"[账号 {uid}] 签到被服务器限频 (code={code}): {msg}")
+        log.warning(f"[账号 {uid}] 非程序故障, 将在下一检查点自动重试; 请勿手动反复触发以免加重限频")
+        return {"success": False, "message": msg, "rate_limited": True}
+
     # 如果有 message 字段, 用它判断; 否则看 HTTP 状态
     if msg and "success" not in msg.lower() and "ok" not in msg.lower():
         # 可能是重复签到等
