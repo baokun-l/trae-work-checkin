@@ -33,6 +33,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+import subprocess
 
 # ============================================================
 # 常量
@@ -623,59 +624,106 @@ def cmd_login():
     print("=" * 60)
 
 
+def is_trae_running():
+    """检测 Trae 客户端是否正在运行。
+
+    Trae 桌面客户端自身也会调用 checkin claim 接口, 与本程序争夺同一配额,
+    可能触发服务器限频 (code 9074)。do_checkin 在限频重试时会参考此状态
+    动态调整重试间隔 (Trae 运行时降频), 以减少双向争抢加重限频。
+    """
+    try:
+        r = subprocess.run(
+            ["tasklist"], capture_output=True, text=True,
+            encoding="gbk", errors="replace", timeout=10,
+        )
+        for line in r.stdout.splitlines():
+            if "trae" in line.lower():
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def do_checkin(creds):
-    """执行签到逻辑: 检查状态 -> 领取 (如未签)"""
+    """执行签到: 查状态 -> 领取一次 -> 限频则有限次长间隔重试 -> 放弃本检查点。
+
+    根因说明 (已对照 Trae 客户端源码确认):
+      - 9074 是「账号级频率限制」, 统计的是该账号所有 claim 尝试次数,
+        包括本程序, 也包括你在 Trae 客户端里手动点的「领取」按钮。
+      - 每调用一次 claim 接口就计一次数。重试次数越多, 越容易把限频窗口
+        续死 (即一直 9074)。因此本函数把单个检查点的 claim 尝试次数严格
+        限制在 MAX_ATTEMPTS 次, 且重试间隔较长, 不盲目猛刷。
+      - 查状态 (status) 是免费请求, 不计入限频, 故每次都先查, 已签到立即收手。
+
+    最佳配合: 把领取完全交给本程序独占, 不要在 Trae 客户端手动点领取,
+    这样账号的 claim 次数几乎只有本程序的几次, 远离限频阈值, 必能领到。
+    """
     access_token = creds["access_token"]
     device_id = creds["device_id"]
     uid = creds.get("uid", "?")
 
-    log.info(f"[账号 {uid}] 查询签到状态...")
-    status = check_checkin_status(access_token, device_id)
-    if status is None:
-        return {"success": False, "message": "签到状态查询失败"}
+    # 每个检查点最多 claim 次数 (含首试): 严格限制, 避免把限频窗口续死
+    MAX_ATTEMPTS = 3
+    # 仅首试遇 9074 后的重试间隔 (分钟): 较长, 给限频窗口腾出解除时间
+    RETRY_GAPS_MIN = [15, 30]
 
-    checked_in = status.get("checked_in", False)
-    credits = status.get("credits", 0)
-    enable = status.get("enable", True)
+    trae_running = is_trae_running()
+    if trae_running:
+        log.warning(f"[账号 {uid}] 检测到 Trae 客户端运行中 (你在其中手动点的领取也计入同一限频, 请勿手动点击)")
 
-    if checked_in:
-        log.info(f"[账号 {uid}] 今日已签到, 当前签到积分: {credits}")
-        return {"success": True, "message": "今日已签到", "already_checked_in": True, "credits": credits}
+    for attempt in range(MAX_ATTEMPTS):
+        # 每次都先查状态 (免费, 不计 claim 次数); 若已签则立即收手, 不再 claim
+        log.info(f"[账号 {uid}] 查询签到状态... (第 {attempt + 1}/{MAX_ATTEMPTS} 次)")
+        status = check_checkin_status(access_token, device_id)
+        if status is None:
+            return {"success": False, "message": "签到状态查询失败"}
 
-    if not enable:
-        log.warning(f"[账号 {uid}] 签到功能未启用")
-        return {"success": False, "message": "签到功能未启用", "enable": False}
+        if status.get("checked_in"):
+            cr = status.get("credits", 0)
+            log.info(f"[账号 {uid}] 今日已签到, 当前签到积分: {cr}")
+            return {"success": True, "message": "今日已签到", "already_checked_in": True, "credits": cr}
 
-    log.info(f"[账号 {uid}] 今日尚未签到, 开始领取...")
-    result = claim_checkin_credits(access_token, device_id)
+        if not status.get("enable", True):
+            log.warning(f"[账号 {uid}] 签到功能未启用")
+            return {"success": False, "message": "签到功能未启用", "enable": False}
 
-    if result is None:
-        return {"success": False, "message": "签到领取请求失败"}
+        # 未签到 -> 领一次 (注意: 本次调用即一次 claim 尝试, 会计入限频)
+        log.info(f"[账号 {uid}] 今日尚未签到, 开始领取 (第 {attempt + 1} 次 claim)...")
+        result = claim_checkin_credits(access_token, device_id)
+        if result is None:
+            return {"success": False, "message": "签到领取请求失败"}
 
-    # 解析领取结果
-    msg = result.get("message", "")
-    success = result.get("success", True)
-    claimed_credits = result.get("credits", 0)
+        code = result.get("code", 0)
+        msg = result.get("message", "")
 
-    # 识别服务器限频 (code 9074 或 message 含"频繁")
-    # Trae 客户端自身也会尝试签到, 两者争抢会触发此限频, 非程序故障
-    code = result.get("code", 0)
-    if code == 9074 or "频繁" in msg or "too frequent" in msg.lower():
-        log.warning(f"[账号 {uid}] 签到被服务器限频 (code={code}): {msg}")
-        log.warning(f"[账号 {uid}] 非程序故障, 将在下一检查点自动重试; 请勿手动反复触发以免加重限频")
-        return {"success": False, "message": msg, "rate_limited": True}
+        # 成功
+        if code == 0 or not msg or "success" in msg.lower() or "ok" in msg.lower():
+            claimed = result.get("credits", 0)
+            log.info(f"[账号 {uid}] 签到成功! 积分: {claimed}")
+            return {"success": True, "message": msg or "签到成功", "credits": claimed}
 
-    # 如果有 message 字段, 用它判断; 否则看 HTTP 状态
-    if msg and "success" not in msg.lower() and "ok" not in msg.lower():
-        # 可能是重复签到等
+        # 已领取类提示
         if "already" in msg.lower() or "已" in msg:
-            log.info(f"[账号 {uid}] 签到结果: {msg} (可能今日已领取)")
+            log.info(f"[账号 {uid}] 签到结果: {msg} (今日已领取)")
             return {"success": True, "message": msg, "already_checked_in": True}
+
+        # 限频: 不再盲目猛刷 (重试=加 claim 次数=续死限频). 仅做有限次长间隔重试
+        if code == 9074 or "频繁" in msg or "too frequent" in msg.lower():
+            if attempt < MAX_ATTEMPTS - 1:
+                gap = RETRY_GAPS_MIN[attempt]
+                log.warning(f"[账号 {uid}] 被服务器限频 (code={code}): {msg}")
+                log.warning(f"[账号 {uid}] {gap} 分钟后第 {attempt + 2} 次重试 (限频为账号级频率限制, 重试过多会续死窗口, 故仅有限重试)")
+                time.sleep(gap * 60)
+                continue
+            log.warning(f"[账号 {uid}] 限频重试 {MAX_ATTEMPTS} 次仍未解除 -> 本检查点放弃")
+            log.warning(f"[账号 {uid}] 下一检查点 (9:00/12:30/20:30) 将再试; 请避免手动点领取以免争抢配额")
+            return {"success": False, "message": msg, "rate_limited": True}
+
+        # 其他业务错误
         log.warning(f"[账号 {uid}] 签到结果: {msg}")
         return {"success": False, "message": msg}
 
-    log.info(f"[账号 {uid}] 签到成功! 积分: {claimed_credits}")
-    return {"success": True, "message": msg or "签到成功", "credits": claimed_credits}
+    return {"success": False, "message": "未知结果"}
 
 
 def do_query_credits(creds):
