@@ -8,7 +8,8 @@ Trae Work 每日积分自动领取程序
   2. Token 自动刷新 (过期前 24h 预刷新)
   3. 每日积分签到 (checkin_credits/status + claim)
   4. 积分余额查询
-  5. 完整日志记录 + 异常重试机制
+  5. 领取频率控制: 并发锁 + 请求间隔 + 限频退避暂停/自动恢复 (规避 9074)
+  6. 完整日志记录 + 异常重试机制
 
 用法:
   python trae_work_checkin.py login      # 交互式登录, 获取并保存凭证
@@ -64,6 +65,31 @@ RETRY_DELAY = 5  # 秒
 
 # Token 过期前提前刷新的时间 (秒)
 REFRESH_AHEAD_SECONDS = 24 * 3600  # 24 小时
+
+# ============================================================
+# 领取频率控制 (Frequency Control) —— 规避 9074 账号级限频
+# ============================================================
+# 根因: 9074 是「账号级频率限制」, 统计该账号所有 claim 尝试次数
+#       (本程序 + Trae 客户端手动领取 共享同一配额)。
+#       请求越密集, 越容易把限频窗口续死。故自动领取必须克制。
+#
+# 三道防线:
+#   1. 并发保护  -> 文件锁, 同一时刻只允许一个领取进程 (防止定时任务/手动重叠)
+#   2. 请求间隔  -> 两次 claim 尝试之间的最小间隔 (MIN_CLAIM_INTERVAL_MIN)
+#   3. 退避暂停  -> 连续命中限频后自动暂停并递延恢复, 不在本函数内循环猛刷
+#
+# 状态持久化到 claim_guard.json, 跨进程/跨定时任务共享, 保证节奏一致。
+CLAIM_GUARD_FILE = SCRIPT_DIR / "claim_guard.json"   # 限频守护状态(跨进程)
+CLAIM_LOCK_FILE = SCRIPT_DIR / "claim.lock"          # 并发锁
+LOCK_STALE_SECONDS = 10 * 60                          # 锁超过此时长视为失效进程遗留
+_CLAIM_LOCK_FD = None                                  # 进程内已持有的锁 fd (幂等用)
+
+# 请求间隔限制: 两次 claim 尝试之间的最小间隔(分钟)
+MIN_CLAIM_INTERVAL_MIN = 30
+# 每日最多 claim 尝试次数(含成功), 越保守越安全
+MAX_DAILY_CLAIM_ATTEMPTS = 6
+# 连续触发限频后的退避暂停(分钟), 递增, 给服务器限频窗口腾出解除时间
+BACKOFF_PAUSE_MIN = [30, 60, 120, 240, 360]
 
 
 # ============================================================
@@ -644,86 +670,252 @@ def is_trae_running():
     return False
 
 
-def do_checkin(creds):
-    """执行签到: 查状态 -> 领取一次 -> 限频则有限次长间隔重试 -> 放弃本检查点。
+def _fmt_ts(ts):
+    """将 UTC 时间戳格式化为 CST 字符串, 用于日志展示暂停/恢复时间"""
+    if not ts:
+        return "?"
+    return datetime.fromtimestamp(ts, CST).strftime("%Y-%m-%d %H:%M:%S")
 
-    根因说明 (已对照 Trae 客户端源码确认):
-      - 9074 是「账号级频率限制」, 统计的是该账号所有 claim 尝试次数,
-        包括本程序, 也包括你在 Trae 客户端里手动点的「领取」按钮。
-      - 每调用一次 claim 接口就计一次数。重试次数越多, 越容易把限频窗口
-        续死 (即一直 9074)。因此本函数把单个检查点的 claim 尝试次数严格
-        限制在 MAX_ATTEMPTS 次, 且重试间隔较长, 不盲目猛刷。
-      - 查状态 (status) 是免费请求, 不计入限频, 故每次都先查, 已签到立即收手。
 
-    最佳配合: 把领取完全交给本程序独占, 不要在 Trae 客户端手动点领取,
-    这样账号的 claim 次数几乎只有本程序的几次, 远离限频阈值, 必能领到。
+def load_guard():
+    """读取限频守护状态(跨进程共享)。日期变更则重置当日计数。
+
+    状态字段:
+      date                      当日日期(用于跨天重置)
+      last_attempt              上次 claim 尝试的 UTC 时间戳
+      daily_attempts            当日 claim 尝试次数
+      consecutive_rate_limits   连续命中限频次数(用于退避递增)
+      paused_until              自动暂停截止 UTC 时间戳(此前不尝试)
+      last_success              上次成功领取的 UTC 时间戳
+    """
+    today = datetime.now(CST).strftime("%Y-%m-%d")
+    guard = {
+        "date": today,
+        "last_attempt": None,
+        "daily_attempts": 0,
+        "consecutive_rate_limits": 0,
+        "paused_until": None,
+        "last_success": None,
+    }
+    try:
+        with open(CLAIM_GUARD_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        for k in guard:
+            if k in data:
+                guard[k] = data[k]
+    except Exception:
+        pass
+    # 跨天: 重置当日计数(限频暂停也一并清零, 新的一天重新计时)
+    if guard["date"] != today:
+        guard["date"] = today
+        guard["daily_attempts"] = 0
+        guard["consecutive_rate_limits"] = 0
+        guard["paused_until"] = None
+    return guard
+
+
+def save_guard(guard):
+    """原子写入限频守护状态, 避免并发写损坏"""
+    try:
+        tmp = CLAIM_GUARD_FILE.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(guard, f, ensure_ascii=False, indent=2)
+        tmp.replace(CLAIM_GUARD_FILE)
+    except Exception:
+        pass
+
+
+def acquire_claim_lock():
+    """获取领取并发锁(原子创建), 同一时刻只允许一个领取进程。
+
+    采用 os.open(O_CREAT|O_EXCL) 的原子语义: 文件已存在则说明另一进程
+    正在领取, 本次立即跳过, 从根本上杜绝定时任务与手动运行叠加猛刷。
+    锁文件超过 LOCK_STALE_SECONDS 视为失效进程遗留, 自动回收。
+    进程内幂等: 已持有则直接返回 False(视为被占用), 不做重复获取。
+    返回 True 表示成功获取(已注册退出清理), False 表示被其他实例占用。
+    """
+    global _CLAIM_LOCK_FD
+    # 进程内已持有 -> 视为占用, 不再重复获取
+    if _CLAIM_LOCK_FD is not None:
+        return False
+    try:
+        fd = os.open(str(CLAIM_LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        # 已有锁: 判断是否陈旧
+        try:
+            age = time.time() - os.path.getmtime(str(CLAIM_LOCK_FILE))
+        except OSError:
+            return False
+        if age > LOCK_STALE_SECONDS:
+            try:
+                os.remove(str(CLAIM_LOCK_FILE))
+            except OSError:
+                return False
+            try:
+                fd = os.open(str(CLAIM_LOCK_FILE), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                return False
+        else:
+            return False
+    # 记录 PID 便于排查, 并刷盘
+    try:
+        os.write(fd, str(os.getpid()).encode())
+        os.fsync(fd)
+    except OSError:
+        pass
+
+    _CLAIM_LOCK_FD = fd
+
+    def _release():
+        global _CLAIM_LOCK_FD
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.remove(str(CLAIM_LOCK_FILE))
+        except OSError:
+            pass
+        _CLAIM_LOCK_FD = None
+
+    import atexit
+    atexit.register(_release)
+    return True
+
+
+def do_checkin(creds, force=False):
+    """执行签到 (带频率控制): 查状态 -> 单次领取 -> 限频则自动暂停退避。
+
+    设计目标: 自动领取绝不因频繁请求而把自己(及手动领取)限频卡死。
+
+    关键改动 (对比旧版):
+      - 单次尝试, 不在函数内循环重试。节奏完全交由「限频守护状态 + 定时任务」
+        跨进程协调, 避免密集重试把 9074 窗口续死。
+      - 三道防线:
+          1) 并发保护 acquire_claim_lock(): 同时只允许一个领取进程。
+          2) 请求间隔 MIN_CLAIM_INTERVAL_MIN: 两次 claim 至少间隔 N 分钟。
+          3) 退避暂停 BACKOFF_PAUSE_MIN: 连续限频后自动暂停并递延恢复。
+      - 查状态 (status) 是免费请求, 不计入限频, 故每次都先查; 已签到立即
+        收手且不计 claim 次数, 也不影响 Trae 客户端手动领取的正常流程。
+      - force=True (checkin --force) 仅绕过「间隔/暂停/每日上限」闸门, 仍保持
+        单次尝试与并发锁, 供用户显式手动触发, 不影响自动领取的克制策略。
+
+    手动领取 (Trae 客户端「领取」按钮) 走的是客户端自身逻辑, 与本项目无关,
+    本频率控制不会对其产生任何影响。
     """
     access_token = creds["access_token"]
     device_id = creds["device_id"]
     uid = creds.get("uid", "?")
 
-    # 每个检查点最多 claim 次数 (含首试): 严格限制, 避免把限频窗口续死
-    MAX_ATTEMPTS = 3
-    # 仅首试遇 9074 后的重试间隔 (分钟): 较长, 给限频窗口腾出解除时间
-    RETRY_GAPS_MIN = [15, 30]
+    # 并发保护: 同一时刻只允许一个领取进程 (自动模式强制)
+    if not acquire_claim_lock():
+        if force:
+            log.warning(f"[账号 {uid}] 另一领取进程运行中, --force 仍尝试单次领取")
+        else:
+            log.warning(f"[账号 {uid}] 检测到另一领取进程正在运行, 本次跳过 (并发保护)")
+            return {"success": False, "message": "并发跳过", "skipped": True, "reason": "concurrent"}
 
-    trae_running = is_trae_running()
-    if trae_running:
-        log.warning(f"[账号 {uid}] 检测到 Trae 客户端运行中 (你在其中手动点的领取也计入同一限频, 请勿手动点击)")
+    # 信息提示: Trae 客户端运行中时, 其手动领取与本程序共享同一限频配额
+    if is_trae_running():
+        log.info(f"[账号 {uid}] 检测到 Trae 客户端运行中: 其手动「领取」与本程序共享账号级限频配额, 建议避免手动点击以免争抢")
 
-    for attempt in range(MAX_ATTEMPTS):
-        # 每次都先查状态 (免费, 不计 claim 次数); 若已签则立即收手, 不再 claim
-        log.info(f"[账号 {uid}] 查询签到状态... (第 {attempt + 1}/{MAX_ATTEMPTS} 次)")
-        status = check_checkin_status(access_token, device_id)
-        if status is None:
-            return {"success": False, "message": "签到状态查询失败"}
+    guard = load_guard()
+    now = time.time()
 
-        if status.get("checked_in"):
-            cr = status.get("credits", 0)
-            log.info(f"[账号 {uid}] 今日已签到, 当前签到积分: {cr}")
-            return {"success": True, "message": "今日已签到", "already_checked_in": True, "credits": cr}
+    # ---- 频率控制闸门 (force 模式绕过, 但仍受并发锁与单次尝试约束) ----
+    if not force:
+        # 1) 退避暂停期: 限频后自动暂停, 暂停期内不发起 claim
+        pu = guard.get("paused_until")
+        if pu is not None and now < pu:
+            remain = int((pu - now) / 60)
+            log.warning(f"[账号 {uid}] 限频自动暂停中, 将于 {_fmt_ts(pu)} 恢复 (剩余约 {remain} 分钟); 本次跳过")
+            return {"success": False, "message": "限频暂停中", "skipped": True, "paused": True,
+                    "resume_at": pu, "resume_at_str": _fmt_ts(pu)}
 
-        if not status.get("enable", True):
-            log.warning(f"[账号 {uid}] 签到功能未启用")
-            return {"success": False, "message": "签到功能未启用", "enable": False}
+        # 2) 最小请求间隔: 两次 claim 尝试至少间隔 MIN_CLAIM_INTERVAL_MIN 分钟
+        la = guard.get("last_attempt")
+        if la is not None and (now - la) < MIN_CLAIM_INTERVAL_MIN * 60:
+            remain = int((MIN_CLAIM_INTERVAL_MIN * 60 - (now - la)) / 60) + 1
+            log.info(f"[账号 {uid}] 距上次领取尝试不足 {MIN_CLAIM_INTERVAL_MIN} 分钟 (约剩 {remain} 分), 跳过本次 claim")
+            return {"success": False, "message": "间隔不足", "skipped": True, "reason": "interval"}
 
-        # 未签到 -> 领一次 (注意: 本次调用即一次 claim 尝试, 会计入限频)
-        log.info(f"[账号 {uid}] 今日尚未签到, 开始领取 (第 {attempt + 1} 次 claim)...")
-        result = claim_checkin_credits(access_token, device_id)
-        if result is None:
-            return {"success": False, "message": "签到领取请求失败"}
+        # 3) 每日尝试次数上限: 越保守越安全
+        if guard.get("daily_attempts", 0) >= MAX_DAILY_CLAIM_ATTEMPTS:
+            log.warning(f"[账号 {uid}] 今日 claim 尝试已达上限 ({MAX_DAILY_CLAIM_ATTEMPTS}), 停止自动领取, 次日自动重置")
+            return {"success": False, "message": "每日上限", "skipped": True, "reason": "daily_cap"}
 
-        code = result.get("code", 0)
-        msg = result.get("message", "")
+    # ---- 先查状态 (免费请求): 已签到立即收手, 不计 claim 次数 ----
+    log.info(f"[账号 {uid}] 查询签到状态...")
+    status = check_checkin_status(access_token, device_id)
+    if status is None:
+        return {"success": False, "message": "签到状态查询失败"}
 
-        # 成功
-        if code == 0 or not msg or "success" in msg.lower() or "ok" in msg.lower():
-            claimed = result.get("credits", 0)
-            log.info(f"[账号 {uid}] 签到成功! 积分: {claimed}")
-            return {"success": True, "message": msg or "签到成功", "credits": claimed}
+    if status.get("checked_in"):
+        cr = status.get("credits", 0)
+        log.info(f"[账号 {uid}] 今日已签到, 当前签到积分: {cr}")
+        # 同步清零限频计数(已成功), 不影响手动领取
+        guard["consecutive_rate_limits"] = 0
+        guard["paused_until"] = None
+        save_guard(guard)
+        return {"success": True, "message": "今日已签到", "already_checked_in": True, "credits": cr}
 
-        # 已领取类提示
-        if "already" in msg.lower() or "已" in msg:
-            log.info(f"[账号 {uid}] 签到结果: {msg} (今日已领取)")
-            return {"success": True, "message": msg, "already_checked_in": True}
+    if not status.get("enable", True):
+        log.warning(f"[账号 {uid}] 签到功能未启用")
+        return {"success": False, "message": "签到功能未启用", "enable": False}
 
-        # 限频: 不再盲目猛刷 (重试=加 claim 次数=续死限频). 仅做有限次长间隔重试
-        if code == 9074 or "频繁" in msg or "too frequent" in msg.lower():
-            if attempt < MAX_ATTEMPTS - 1:
-                gap = RETRY_GAPS_MIN[attempt]
-                log.warning(f"[账号 {uid}] 被服务器限频 (code={code}): {msg}")
-                log.warning(f"[账号 {uid}] {gap} 分钟后第 {attempt + 2} 次重试 (限频为账号级频率限制, 重试过多会续死窗口, 故仅有限重试)")
-                time.sleep(gap * 60)
-                continue
-            log.warning(f"[账号 {uid}] 限频重试 {MAX_ATTEMPTS} 次仍未解除 -> 本检查点放弃")
-            log.warning(f"[账号 {uid}] 下一检查点 (9:00/12:30/20:30) 将再试; 请避免手动点领取以免争抢配额")
-            return {"success": False, "message": msg, "rate_limited": True}
+    # ---- 领取 (单次; 不在本函数内循环重试, 节奏交由定时任务+守护状态) ----
+    guard["last_attempt"] = time.time()
+    guard["daily_attempts"] = guard.get("daily_attempts", 0) + 1
 
-        # 其他业务错误
-        log.warning(f"[账号 {uid}] 签到结果: {msg}")
-        return {"success": False, "message": msg}
+    log.info(f"[账号 {uid}] 今日尚未签到, 发起领取 (当日第 {guard['daily_attempts']} 次尝试)...")
+    result = claim_checkin_credits(access_token, device_id)
+    if result is None:
+        # 网络层失败: 不计入限频, 回退本次计数, 留给下一检查点
+        guard["daily_attempts"] = max(0, guard["daily_attempts"] - 1)
+        save_guard(guard)
+        return {"success": False, "message": "签到领取请求失败"}
 
-    return {"success": False, "message": "未知结果"}
+    code = result.get("code", 0)
+    msg = result.get("message", "")
+
+    # 成功
+    if code == 0 or not msg or "success" in msg.lower() or "ok" in msg.lower():
+        claimed = result.get("credits", 0)
+        log.info(f"[账号 {uid}] 签到成功! 积分: {claimed}")
+        guard["consecutive_rate_limits"] = 0
+        guard["paused_until"] = None
+        guard["last_success"] = time.time()
+        save_guard(guard)
+        return {"success": True, "message": msg or "签到成功", "credits": claimed}
+
+    # 已领取类提示
+    if "already" in msg.lower() or "已" in msg:
+        log.info(f"[账号 {uid}] 签到结果: {msg} (今日已领取)")
+        guard["consecutive_rate_limits"] = 0
+        guard["paused_until"] = None
+        save_guard(guard)
+        return {"success": True, "message": msg, "already_checked_in": True}
+
+    # 限频: 进入自动暂停(退避), 不立即重试(重试=加 claim 次数=续死窗口)
+    if code == 9074 or "频繁" in msg or "too frequent" in msg.lower():
+        n = guard.get("consecutive_rate_limits", 0) + 1
+        guard["consecutive_rate_limits"] = n
+        idx = min(n - 1, len(BACKOFF_PAUSE_MIN) - 1)
+        pause_min = BACKOFF_PAUSE_MIN[idx]
+        guard["paused_until"] = time.time() + pause_min * 60
+        save_guard(guard)
+        log.warning(f"[账号 {uid}] 触发服务器限频 (code={code}): {msg}")
+        log.warning(f"[账号 {uid}] 自动暂停 {pause_min} 分钟, 将于 {_fmt_ts(guard['paused_until'])} 自动恢复")
+        log.warning(f"[账号 {uid}] 恢复后由下一检查点(9:00/12:30/20:30)尝试; 9074 为账号级频率限制, 请在 Trae 客户端避免手动点领取以免争抢配额")
+        return {"success": False, "message": msg, "rate_limited": True,
+                "paused_min": pause_min, "resume_at": guard["paused_until"],
+                "resume_at_str": _fmt_ts(guard["paused_until"])}
+
+    # 其他业务错误
+    log.warning(f"[账号 {uid}] 签到结果: {msg}")
+    save_guard(guard)
+    return {"success": False, "message": msg}
+
 
 
 def do_query_credits(creds):
@@ -753,7 +945,8 @@ def do_query_credits(creds):
 
 
 def cmd_checkin():
-    """签到命令: 刷新Token -> 签到 -> 查积分"""
+    """签到命令: 刷新Token -> 签到 -> 查积分 (支持 --force 绕过频率闸门)"""
+    force = "--force" in sys.argv[1:]
     creds = load_credentials()
     if creds is None:
         return
@@ -764,7 +957,7 @@ def cmd_checkin():
         log.error(f"Token 刷新失败, 无法继续: {e}")
         return
 
-    do_checkin(creds)
+    do_checkin(creds, force=force)
 
 
 def cmd_status():
@@ -857,9 +1050,9 @@ def cmd_all():
         log.error("跳过本次签到 (Token 无效)")
         return
 
-    # Step 2: 签到
+    # Step 2: 签到 (自动模式, 受频率控制约束)
     try:
-        result = do_checkin(creds)
+        result = do_checkin(creds, force=False)
         log.info(f"签到结果: {json.dumps(result, ensure_ascii=False)}")
     except Exception as e:
         log.error(f"签到过程异常: {e}")
@@ -954,7 +1147,8 @@ USAGE = """
 Trae Work 每日积分自动领取程序
 用法:
   python trae_work_checkin.py login      交互式登录, 获取并保存凭证
-  python trae_work_checkin.py checkin   执行签到 (刷新Token + 签到)
+  python trae_work_checkin.py checkin   执行签到 (刷新Token + 签到, 受频率控制约束)
+  python trae_work_checkin.py checkin --force   绕过频率闸门强制单次领取(显式手动用)
   python trae_work_checkin.py status     查看签到状态与积分余额
   python trae_work_checkin.py refresh    手动刷新 Token
   python trae_work_checkin.py all       全流程: 刷新Token + 签到 + 查积分 (定时任务用)

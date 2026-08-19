@@ -8,6 +8,10 @@ logs/
 *.state
 *.tmp
 
+# 限频守护状态 & 并发锁 (运行时生成, 不提交)
+claim_guard.json
+claim.lock
+
 # Python
 __pycache__/
 *.pyc
