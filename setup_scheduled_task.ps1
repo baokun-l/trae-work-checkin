@@ -51,11 +51,12 @@ Write-Host ""
 # 任务名称前缀
 $TaskPrefix = "TraeWorkCheckin"
 
-# 三个执行时间: 早 9:00 / 中 12:30 / 晚 20:30
+# 四个执行时间: 早 9:00 / 中 12:30 / 晚 20:30 / 深夜 22:00(深闲时段兜底)
 $Times = @(
     @{ Time = "09:00"; Label = "早" },
     @{ Time = "12:30"; Label = "中" },
-    @{ Time = "20:30"; Label = "晚" }
+    @{ Time = "20:30"; Label = "晚" },
+    @{ Time = "22:00"; Label = "深夜" }
 )
 
 $Action = "`"$PythonExe`" `"$ScriptPath`" all"
