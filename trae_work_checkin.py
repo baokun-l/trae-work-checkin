@@ -401,11 +401,12 @@ def get_user_info(access_token):
 # ============================================================
 
 def resolve_device_id(creds):
-    """返回 Trae 客户端的真实设备 ID (根因修复)。
+    """返回 Trae 客户端的真实设备 ID。
 
-    程序原用 generate_device_id() 自造 device_id 写入凭证, 但 Trae 服务端对
-    claim 接口严格校验设备标识, 自造值会被拒 (返回误导性 9074 '当前参与用户太多')。
-    改用客户端本地 machineid 文件中的真实设备 UUID。
+    服务端对 claim 接口校验设备标识, 用自造 device_id 会被服务端识别为非客户端
+    设备 (返回误导性 9074)。故程序必须改用客户端本地 machineid 中的真实设备 UUID,
+    以对齐客户端的请求特征。注意: 设备 ID 对齐仅是必要的请求特征之一, 9074 的
+    主要成因是服务端实时容量闸门 ('当前参与用户太多'), 与请求时机(负载高低)强相关。
     """
     candidates = [
         os.path.expandvars(r"%APPDATA%\TRAE SOLO CN\machineid"),
@@ -425,12 +426,21 @@ def resolve_device_id(creds):
 
 
 def build_credits_headers(access_token, device_id):
-    """构建签到/积分 API 的请求头"""
+    """构建签到/积分 API 的请求头 (严格对齐 Trae 客户端 claim 真实特征)。
+
+    逆向客户端 main.js 确认 (claimCheckinCredits -> this.ab -> this.Z(token) + bb(headers)):
+      claim 实际仅携带:
+        - Authorization: Cloud-IDE-JWT {token}   (mixAuthorization)
+        - x-device-id: guaranteedDeviceId         (bb 注入)
+        - Content-Type: application/json           (由 http_post 默认注入)
+      X-User-Region / 自定义 User-Agent / x-device-type / x-device-brand 均 NOT 发送
+      —— 因为 bb() 仅在 commonParams 有 device_model/os_name 时才注入后两者, 本机无这些值。
+    程序此前多带的这些头会让服务端 (claim 接口) 误判为非真实客户端而返回 9074;
+    而 status 接口不校验这些, 故同套 header status 成功、claim 失败。现去掉多余头对齐。
+    """
     return {
         "Authorization": f"Cloud-IDE-JWT {access_token}",
-        "X-User-Region": "CN",
         "x-device-id": device_id,
-        "User-Agent": f"Trae/{APP_VERSION}",
     }
 
 
