@@ -10,6 +10,7 @@ Trae Work 每日积分自动领取程序
   4. 积分余额查询
   5. 领取频率控制: 并发锁 + 请求间隔 + 进程内退避重试 + 跨检查点暂停 (应对 9074)
   6. 完整日志记录 + 异常重试机制
+  7. 登录态失效自动重新登录兜底 (refresh token 过期时: 交互式终端自动重登 / 定时任务写 login_required.flag 提示)
 
 用法:
   python trae_work_checkin.py login      # 交互式登录, 获取并保存凭证
@@ -324,6 +325,11 @@ def parse_callback_url(callback_url):
     }
 
 
+class AuthExpiredError(Exception):
+    """登录态彻底失效 (refresh token 无效/过期), 需重新登录。"""
+    pass
+
+
 def exchange_token(refresh_token, machine_id, device_id):
     """
     用 RefreshToken 换取 Access Token
@@ -344,13 +350,22 @@ def exchange_token(refresh_token, machine_id, device_id):
     )
 
     if "_http_error" in resp:
-        raise RuntimeError(f"ExchangeToken 失败: HTTP {resp['_http_error']}")
+        code = resp["_http_error"]
+        body = resp.get("_body", "")
+        # 鉴权类失败 (401/403 或响应明确 invalid/expired/unauthorized/forbidden)
+        # -> 登录态失效, 抛 AuthExpiredError 触发重新登录兜底
+        auth_like = code in (401, 403) or any(
+            k in body.lower() for k in ("invalid", "expired", "unauthorized", "forbidden")
+        )
+        if auth_like:
+            raise AuthExpiredError(f"ExchangeToken 鉴权失败 HTTP {code}: 登录态可能已失效, 需重新登录")
+        raise RuntimeError(f"ExchangeToken 失败: HTTP {code}")
 
     result = resp.get("Result") or {}
     token = result.get("Token") or ""
     if not token:
-        raise RuntimeError(
-            f"ExchangeToken 失败: 未获取到 Token, 响应: {json.dumps(resp, ensure_ascii=False)[:300]}"
+        raise AuthExpiredError(
+            f"ExchangeToken 未返回 Token, 登录态可能已失效, 响应: {json.dumps(resp, ensure_ascii=False)[:200]}"
         )
 
     new_refresh = result.get("RefreshToken") or refresh_token
@@ -401,22 +416,50 @@ def get_user_info(access_token):
 # ============================================================
 
 def resolve_device_id(creds):
-    """返回 Trae 客户端的真实设备 ID。
+    """返回 Trae 客户端的真实设备 ID (x-device-id)。
 
-    服务端对 claim 接口校验设备标识, 用自造 device_id 会被服务端识别为非客户端
-    设备 (返回误导性 9074)。故程序必须改用客户端本地 machineid 中的真实设备 UUID,
-    以对齐客户端的请求特征。注意: 设备 ID 对齐仅是必要的请求特征之一, 9074 的
-    主要成因是服务端实时容量闸门 ('当前参与用户太多'), 与请求时机(负载高低)强相关。
+    关键风控事实 (逆向多个开源实现 + 实测确认):
+      服务端对 claim 接口要求 x-device-id 为 **16 位十进制 Aha 设备号**,
+      该值存于官方客户端 storage.json 的键 `iCubeAuthInfo://icube-dc:{16位数字}`
+      (storage.json 位置: %APPDATA%\\<客户端>\\User\\globalStorage\\storage.json)。
+      使用 UUID / GUID / hex 设备号会被风控判定为非客户端设备, 返回误导性 9074
+      ("当前参与用户太多")。`has_device_id_updated_to_aha=true` 也印证客户端已把
+      UUID 升级为 Aha 数字号。
+
+    解析优先级:
+      1) storage.json 的 iCubeAuthInfo://icube-dc:{16位数字}  (最准确, 客户端同款)
+      2) machineid 文件 (UUID, 旧版/遥测用, 可能仍触发 9074)
+      3) 凭证文件里的 device_id
     """
-    candidates = [
-        os.path.expandvars(r"%APPDATA%\TRAE SOLO CN\machineid"),
-        os.path.expandvars(r"%APPDATA%\Trae CN\machineid"),
-        os.path.expandvars(r"%APPDATA%\Trae\machineid"),
+    # 1) 优先从客户端 storage.json 提取 Aha 16 位数字设备号
+    storage_candidates = [
+        os.path.expandvars(r"%APPDATA%\TRAE SOLO CN\User\globalStorage\storage.json"),
+        os.path.expandvars(r"%APPDATA%\Trae CN\User\globalStorage\storage.json"),
+        os.path.expandvars(r"%APPDATA%\Trae\User\globalStorage\storage.json"),
     ]
-    for p in candidates:
+    prefix = "iCubeAuthInfo://icube-dc:"
+    for sp in storage_candidates:
         try:
-            if os.path.isfile(p):
-                with open(p, encoding="utf-8") as f:
+            if os.path.isfile(sp):
+                with open(sp, encoding="utf-8", errors="ignore") as f:
+                    data = json.load(f)
+                for k in data.keys():
+                    if k.startswith(prefix):
+                        cand = k[len(prefix):]
+                        if cand.isdigit() and len(cand) >= 8:
+                            return cand
+        except Exception:
+            pass
+    # 2) 回退: machineid (UUID) 或 凭证 device_id
+    for p in [
+        r"%APPDATA%\TRAE SOLO CN\machineid",
+        r"%APPDATA%\Trae CN\machineid",
+        r"%APPDATA%\Trae\machineid",
+    ]:
+        try:
+            pp = os.path.expandvars(p)
+            if os.path.isfile(pp):
+                with open(pp, encoding="utf-8") as f:
                     v = f.read().strip()
                     if v:
                         return v
@@ -426,21 +469,21 @@ def resolve_device_id(creds):
 
 
 def build_credits_headers(access_token, device_id):
-    """构建签到/积分 API 的请求头 (严格对齐 Trae 客户端 claim 真实特征)。
+    """构建签到/积分 API 的请求头 (对齐 Trae 客户端 claim 真实特征)。
 
-    逆向客户端 main.js 确认 (claimCheckinCredits -> this.ab -> this.Z(token) + bb(headers)):
-      claim 实际仅携带:
+    经多个开源实现 (C# TRAE-Automatic-sign-in / Go traework2api) 对照 + 实测确认:
+      claim 的真实头集为:
         - Authorization: Cloud-IDE-JWT {token}   (mixAuthorization)
-        - x-device-id: guaranteedDeviceId         (bb 注入)
+        - x-device-id: <16 位 Aha 数字设备号>    (见 resolve_device_id)
+        - X-User-Region: CN                        (region 头, 两开源项目均带)
         - Content-Type: application/json           (由 http_post 默认注入)
-      X-User-Region / 自定义 User-Agent / x-device-type / x-device-brand 均 NOT 发送
-      —— 因为 bb() 仅在 commonParams 有 device_model/os_name 时才注入后两者, 本机无这些值。
-    程序此前多带的这些头会让服务端 (claim 接口) 误判为非真实客户端而返回 9074;
-    而 status 接口不校验这些, 故同套 header status 成功、claim 失败。现去掉多余头对齐。
+      device_id 必须是 16 位 Aha 数字号, 用 UUID/hex 会触发 9074。无需任何原生签名
+      (TTNet/HMAC), 纯 HTTP 即可, 与服务端对写接口的"设备号风控"校验一致。
     """
     return {
         "Authorization": f"Cloud-IDE-JWT {access_token}",
         "x-device-id": device_id,
+        "X-User-Region": "CN",
     }
 
 
@@ -464,7 +507,10 @@ def check_checkin_status(access_token, device_id):
 def claim_checkin_credits(access_token, device_id):
     """
     领取每日积分
-    返回: {success, message, credits, ...}
+    返回: {success, code, message, credits, ...}
+
+    纯标准库 urllib 实现。根因已确认: 9074 由 x-device-id 非 16 位 Aha 数字号触发,
+    与 TLS 指纹/原生签名无关, 故无需 curl_cffi。详见 resolve_device_id / build_credits_headers。
     """
     headers = build_credits_headers(access_token, device_id)
     resp = http_post(
@@ -559,13 +605,53 @@ def refresh_token_if_needed(creds, force=False):
         save_credentials(creds)
         log.info("Token 刷新成功")
         return creds
+    except AuthExpiredError as e:
+        # refresh token 已失效 -> 登录态彻底失效, 走重新登录兜底
+        log.error(f"登录态失效, 尝试重新登录: {e}")
+        return attempt_relogin(creds)
     except Exception as e:
-        log.error(f"Token 刷新失败: {e}")
+        log.error(f"Token 刷新失败(瞬时错误): {e}")
         # 如果刷新失败但 Token 还没过期, 继续用旧的
         if remaining > 0:
             log.warning(f"使用旧 Token 继续 (剩余 {remaining // 3600}h)")
             return creds
-        raise
+        # Token 已过期且刷新失败(非鉴权类错误) -> 也尝试重新登录兜底
+        log.error("Token 已过期且刷新失败, 尝试重新登录兜底")
+        return attempt_relogin(creds)
+
+
+def attempt_relogin(creds):
+    """登录态彻底失效 (refresh token 无效/过期) 时的兜底。
+
+    - 交互式终端 (用户手动运行): 直接调 cmd_login() 重新登录, 登录成功后
+      立即恢复签到。
+    - 非交互 (Windows 定时任务 schtasks 后台运行): 无法人机交互, 写
+      login_required.flag 并打印清晰指引, 然后抛 AuthExpiredError 让调用方
+      优雅退出 (不崩溃、不空转重试)。
+    """
+    if not sys.stdin.isatty():
+        flag = SCRIPT_DIR / "login_required.flag"
+        try:
+            flag.write_text(
+                "登录态已失效, 需重新登录。时间: "
+                + datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
+                + "\n",
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+        log.error("=" * 56)
+        log.error("【需要重新登录】refresh token 已失效, 无法静默续期。")
+        log.error("请在终端手动执行:  python trae_work_checkin.py login")
+        log.error("登录完成后, 自动签到会自行恢复正常 (无需其他操作)。")
+        log.error("=" * 56)
+        raise AuthExpiredError("login required (non-interactive)")
+    log.warning("检测到登录态失效, 自动进入重新登录流程...")
+    cmd_login()  # 交互式重新登录: 生成链接 -> 浏览器登录 -> 粘贴回调 -> 换 Token -> 落盘 + 自动签到
+    fresh = load_credentials()
+    if fresh:
+        return fresh
+    raise AuthExpiredError("relogin failed/cancelled")
 
 
 # ============================================================
@@ -875,7 +961,8 @@ def do_checkin(creds, force=False):
         供用户显式手动触发。
     """
     access_token = creds["access_token"]
-    device_id = creds["device_id"]
+    # 始终重新解析客户端真实 Aha 设备号, 避免凭证里残留的旧/自造 device_id 误用 (9074 根因)
+    device_id = resolve_device_id(creds)
     uid = creds.get("uid", "?")
 
     # 并发保护: 同一时刻只允许一个领取进程
@@ -1019,7 +1106,8 @@ def do_checkin(creds, force=False):
 def do_query_credits(creds):
     """查询积分余额"""
     access_token = creds["access_token"]
-    device_id = creds["device_id"]
+    # 始终重新解析客户端真实 Aha 设备号 (9074 根因), 不信任凭证里的值
+    device_id = resolve_device_id(creds)
     uid = creds.get("uid", "?")
 
     log.info(f"[账号 {uid}] 查询积分余额...")
